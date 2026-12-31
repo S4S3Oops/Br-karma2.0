@@ -1,4 +1,4 @@
-package com.prsocial.worker
+package com.prsocial.webview
 
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -17,19 +17,56 @@ class WorkerApiClient(private val config: WorkerConfig) {
             put("api_key", config.apiKey)
             put("ig_username", config.activeIgUsername)
             put("action", config.actionMode.apiValue)
+        }.toString()
+
+        val candidates = listOf(
+            "POST" to "/worker/auth",
+            "GET" to "/worker/auth",
+            "GET" to "/auth",
+            "GET" to "/me",
+            "GET" to "/status",
+            "GET" to "/tasks/next",
+            "GET" to "/worker/orders/next"
+        )
+
+        val errors = mutableListOf<String>()
+        for ((method, path) in candidates) {
+            try {
+                val raw = request(method, path, if (method == "POST") body else null)
+                return@runCatching "$method $path -> $raw"
+            } catch (e: Exception) {
+                val msg = e.message ?: "err"
+                errors.add("$method $path: $msg")
+                if (!msg.startsWith("HTTP 404")) {
+                    // Auth/method mismatch hole route exist kore
+                    return@runCatching "Route found ($method $path) but $msg"
+                }
+            }
         }
-        val raw = request("POST", "/worker/auth", body.toString())
-        val json = JSONObject(raw)
-        json.optString("message", json.optString("status", "connected"))
+        error(errors.joinToString(" | "))
     }
 
     fun fetchNextOrder(): Result<WorkerOrder?> = runCatching {
         val encAction = URLEncoder.encode(config.actionMode.apiValue, "UTF-8")
         val encUser = URLEncoder.encode(config.activeIgUsername, "UTF-8")
-        val raw = request("GET", "/worker/orders/next?action=$encAction&ig_username=$encUser", null)
-        val root = JSONObject(raw)
-        val obj = root.optJSONObject("order") ?: return@runCatching null
+        val paths = listOf(
+            "/worker/orders/next?action=$encAction&ig_username=$encUser",
+            "/tasks/next?action=$encAction&ig_username=$encUser"
+        )
+        var raw = ""
+        var ok = false
+        for (p in paths) {
+            try {
+                raw = request("GET", p, null)
+                ok = true
+                break
+            } catch (_: Exception) {
+            }
+        }
+        if (!ok) return@runCatching null
 
+        val root = JSONObject(raw)
+        val obj = root.optJSONObject("order") ?: root.optJSONObject("task") ?: return@runCatching null
         val id = obj.optString("id", "")
         val url = obj.optString("url", obj.optString("target_url", ""))
         if (id.isBlank() || url.isBlank()) return@runCatching null
@@ -52,8 +89,13 @@ class WorkerApiClient(private val config: WorkerConfig) {
             put("status", payload.status)
             put("reason", payload.reason)
             put("completed_at", payload.completedAt)
+        }.toString()
+
+        try {
+            request("POST", "/worker/orders/complete", body)
+        } catch (_: Exception) {
+            request("POST", "/tasks/complete", body)
         }
-        request("POST", "/worker/orders/complete", body.toString())
     }
 
     private fun request(method: String, path: String, jsonBody: String?): String {
@@ -76,7 +118,7 @@ class WorkerApiClient(private val config: WorkerConfig) {
         }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
         conn.disconnect()
         if (code !in 200..299) error("HTTP $code: $text")
         return text

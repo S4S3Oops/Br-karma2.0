@@ -2,6 +2,8 @@ package com.prsocial.worker
 
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -15,6 +17,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -23,6 +26,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,17 +37,25 @@ class MainActivity : AppCompatActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("pr_worker_prefs", MODE_PRIVATE) }
+    private val apiStore by lazy { SavedApiStore(prefs) }
+
+    private val logHistory = StringBuilder()
+    private var logDialog: AlertDialog? = null
+    private var logDialogText: EditText? = null
 
     private lateinit var controlsPanel: LinearLayout
     private lateinit var logScroll: ScrollView
+    private lateinit var apiLabelBox: EditText
     private lateinit var apiUrlBox: EditText
     private lateinit var apiKeyBox: EditText
+    private lateinit var savedApiSpinner: Spinner
     private lateinit var igUsernameBox: EditText
     private lateinit var igAccountSpinner: Spinner
     private lateinit var actionSpinner: Spinner
     private lateinit var logView: TextView
     private lateinit var webView: WebView
 
+    private var savedApis: List<SavedApiProfile> = emptyList()
     private var isRunning = false
     private var isBusy = false
     private var activeOrder: WorkerOrder? = null
@@ -90,12 +102,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(12, 12, 12, 12)
         }
 
-        controlsPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        controlsPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        apiLabelBox = EditText(this).apply {
+            hint = "API Label (e.g. PR Social Main)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
         apiUrlBox = EditText(this).apply {
-            hint = "API Base URL (e.g. https://your-domain.com)"
+            hint = "API Base URL (e.g. https://api.pr.social/api/v1)"
             setText(prefs.getString("api_url", ""))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -106,13 +121,46 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
         }
-        val saveAuthBtn = Button(this).apply {
-            text = "Save & Verify API"
-            setOnClickListener { saveAndVerifyApi() }
-        }
+
+        controlsPanel.addView(apiLabelBox)
         controlsPanel.addView(apiUrlBox)
         controlsPanel.addView(apiKeyBox)
-        controlsPanel.addView(saveAuthBtn)
+
+        savedApiSpinner = Spinner(this).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    val item = savedApis.getOrNull(position) ?: return
+                    apiStore.setSelectedIndex(position)
+                    applySavedApi(item)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        controlsPanel.addView(savedApiSpinner)
+
+        val apiRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val saveVerifyBtn = Button(this).apply {
+            text = "Save & Verify"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f)
+            setOnClickListener {
+                saveCurrentApi()
+                saveAndVerifyApi()
+            }
+        }
+        val deleteApiBtn = Button(this).apply {
+            text = "Del API"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f)
+            setOnClickListener { deleteSelectedApi() }
+        }
+        apiRow.addView(saveVerifyBtn)
+        apiRow.addView(deleteApiBtn)
+        controlsPanel.addView(apiRow)
 
         val igRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         igUsernameBox = EditText(this).apply {
@@ -121,10 +169,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
         }
-        val addIgBtn = Button(this).apply {
-            text = "Add IG"
-            setOnClickListener { addIgUsername() }
-        }
+        val addIgBtn = Button(this).apply { text = "Add IG"; setOnClickListener { addIgUsername() } }
         igRow.addView(igUsernameBox)
         igRow.addView(addIgBtn)
         controlsPanel.addView(igRow)
@@ -143,24 +188,33 @@ class MainActivity : AppCompatActivity() {
         }
         controlsPanel.addView(actionSpinner)
 
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val startBtn = Button(this).apply { text = "Start"; setOnClickListener { startWorker() } }
-        val stopBtn = Button(this).apply { text = "Stop"; setOnClickListener { stopWorker() } }
-        val pipBtn = Button(this).apply { text = "PiP"; setOnClickListener { enterPipMode() } }
-        btnRow.addView(startBtn)
-        btnRow.addView(stopBtn)
-        btnRow.addView(pipBtn)
-        controlsPanel.addView(btnRow)
+        val btnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val startBtn = Button(this).apply { text = "START"; setOnClickListener { startWorker() } }
+        val stopBtn = Button(this).apply { text = "STOP"; setOnClickListener { stopWorker() } }
+        val pipBtn = Button(this).apply { text = "PIP"; setOnClickListener { enterPipMode() } }
+        val logsBtn = Button(this).apply { text = "LOGS"; setOnClickListener { showLogsDialog() } }
+        val igLoginBtn = Button(this).apply {
+            text = "IG LOGIN"
+            setOnClickListener {
+                log("IG: Opening instagram.com for login...")
+                webView.loadUrl("https://www.instagram.com/")
+            }
+        }
+        btnRow1.addView(startBtn)
+        btnRow1.addView(stopBtn)
+        btnRow1.addView(pipBtn)
+        btnRow1.addView(logsBtn)
+        btnRow1.addView(igLoginBtn)
+        controlsPanel.addView(btnRow1)
 
         logView = TextView(this).apply {
             setBackgroundColor(Color.parseColor("#05080D"))
             setTextColor(Color.parseColor("#4ADE80"))
             textSize = 11f
             setPadding(10, 10, 10, 10)
-            text = "[INIT] PiP-enabled worker ready.\n"
         }
         logScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 180)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 170)
             addView(logView)
         }
         controlsPanel.addView(logScroll)
@@ -177,9 +231,12 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    val order = activeOrder ?: return
-                    if (url != null && url.contains("instagram.com", ignoreCase = true)) {
-                        injectScript(order)
+                    if (url != null) {
+                        log("WEB: Loaded $url")
+                        val order = activeOrder
+                        if (order != null && url.contains("instagram.com", ignoreCase = true)) {
+                            injectScript(order)
+                        }
                     }
                 }
             }
@@ -187,24 +244,116 @@ class MainActivity : AppCompatActivity() {
         root.addView(webView)
 
         setContentView(root)
+        reloadSavedApis(selectSaved = true)
         updatePipParams()
+        log("INIT: PiP-enabled worker ready. Tap 'IG LOGIN' to sign in to Instagram.")
+    }
+
+    private fun showLogsDialog() {
+        val content = EditText(this).apply {
+            setText(if (logHistory.isNotEmpty()) logHistory.toString() else "No logs yet.")
+            isFocusable = false
+            isClickable = true
+            setTextIsSelectable(true)
+            textSize = 11f
+            setBackgroundColor(Color.parseColor("#05080D"))
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(20, 20, 20, 20)
+        }
+        logDialogText = content
+
+        val scroll = ScrollView(this).apply {
+            addView(content)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        logDialog?.dismiss()
+        logDialog = AlertDialog.Builder(this)
+            .setTitle("Worker Logs")
+            .setView(scroll)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("PR Worker Logs", logHistory.toString()))
+                Toast.makeText(this, "Logs copied", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                logHistory.clear()
+                logView.text = ""
+                logDialogText?.setText("Logs cleared.")
+            }
+            .setNegativeButton("Close", null)
+            .setOnDismissListener { logDialogText = null }
+            .show()
+    }
+
+    private fun reloadSavedApis(selectSaved: Boolean) {
+        savedApis = apiStore.loadAll()
+        val labels = savedApis.map { "${it.label} (${it.apiUrl.removePrefix("https://")})" }
+        savedApiSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            labels
+        )
+        val idx = apiStore.getSelectedIndex(savedApis.size)
+        if (idx >= 0) {
+            savedApiSpinner.setSelection(idx, false)
+            if (selectSaved) applySavedApi(savedApis[idx])
+        }
+    }
+
+    private fun applySavedApi(profile: SavedApiProfile) {
+        apiLabelBox.setText(profile.label)
+        apiUrlBox.setText(profile.apiUrl)
+        apiKeyBox.setText(profile.apiKey)
+        prefs.edit()
+            .putString("api_url", profile.apiUrl)
+            .putString("api_key", profile.apiKey)
+            .apply()
+    }
+
+    private fun saveCurrentApi() {
+        val url = apiUrlBox.text.toString().trim()
+        val key = apiKeyBox.text.toString().trim()
+        if (url.isBlank() || key.isBlank()) {
+            log("ERR: API URL & Key required to save")
+            return
+        }
+        val rawLabel = apiLabelBox.text.toString().trim()
+        val label = if (rawLabel.isNotBlank()) rawLabel else url.removePrefix("https://").substringBefore("/")
+        val updated = apiStore.upsert(SavedApiProfile(label, url, key))
+        val newIdx = updated.indexOfFirst { it.apiUrl == url && it.label == label }.coerceAtLeast(0)
+        apiStore.setSelectedIndex(newIdx)
+        prefs.edit().putString("api_url", url).putString("api_key", key).apply()
+        reloadSavedApis(selectSaved = false)
+        savedApiSpinner.setSelection(newIdx)
+        log("API SAVED: $label")
+    }
+
+    private fun deleteSelectedApi() {
+        val idx = savedApiSpinner.selectedItemPosition
+        if (idx !in savedApis.indices) return
+        val removed = savedApis[idx]
+        apiStore.deleteAt(idx)
+        reloadSavedApis(selectSaved = true)
+        log("API DELETED: ${removed.label}")
     }
 
     private fun updatePipParams() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(9, 16))
-                .build()
-            setPictureInPictureParams(params)
+            setPictureInPictureParams(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16)).build()
+            )
         }
     }
 
     private fun enterPipMode() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(9, 16))
-                .build()
-            enterPictureInPictureMode(params)
+            enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16)).build()
+            )
         } else {
             Toast.makeText(this, "Android 8.0+ lagbe PiP er jonno", Toast.LENGTH_SHORT).show()
         }
@@ -336,6 +485,7 @@ class MainActivity : AppCompatActivity() {
         val code = try {
             assets.open("ig_action_worker.js").bufferedReader().use { it.readText() }
         } catch (_: Exception) {
+            log("ERR: ig_action_worker.js missing in assets/")
             return
         }
         val cfgJson = JSONObject().apply {
@@ -350,6 +500,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript("window.__PR_ORDER_CFG__ = $cfgJson;", null)
         webView.evaluateJavascript(code, null)
+        log("JS: Injected worker for order [${order.id}]")
     }
 
     private fun postCompletion(payload: OrderCompletionPayload) {
@@ -358,7 +509,7 @@ class MainActivity : AppCompatActivity() {
             val res = WorkerApiClient(cfg).completeOrder(payload)
             handler.post {
                 res.onSuccess { log("SYNCED [${payload.orderId}]") }
-                    .onFailure { log("SYNC FAIL: ${it.message}") }
+                    .onFailure { err -> log("SYNC FAIL: ${err.message}") }
                 activeOrder = null
                 isBusy = false
                 CookieManager.getInstance().flush()
@@ -367,7 +518,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun log(msg: String) {
-        logView.append("[${System.currentTimeMillis() % 100000}] $msg\n")
+        val line = "[${System.currentTimeMillis() % 100000}] $msg\n"
+        logHistory.append(line)
+        if (logHistory.length > 60000) {
+            logHistory.delete(0, logHistory.length - 40000)
+        }
+        logView.append(line)
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        logDialogText?.setText(logHistory.toString())
     }
 
     override fun onStop() {

@@ -38,3 +38,9 @@ data class OrderCompletionPayload(
     val reason: String,
     val completedAt: Long
 )
+
+data class SavedApiProfile(
+    val label: String,
+    val apiUrl: String,
+    val apiKey: String
+)

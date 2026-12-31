@@ -1,4 +1,4 @@
-package com.prsocial.webview
+package com.prsocial.worker
 
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -38,7 +38,6 @@ class WorkerApiClient(private val config: WorkerConfig) {
                 val msg = e.message ?: "err"
                 errors.add("$method $path: $msg")
                 if (!msg.startsWith("HTTP 404")) {
-                    // Auth/method mismatch hole route exist kore
                     return@runCatching "Route found ($method $path) but $msg"
                 }
             }
@@ -53,19 +52,17 @@ class WorkerApiClient(private val config: WorkerConfig) {
             "/worker/orders/next?action=$encAction&ig_username=$encUser",
             "/tasks/next?action=$encAction&ig_username=$encUser"
         )
-        var raw = ""
-        var ok = false
+        var raw: String? = null
         for (p in paths) {
             try {
                 raw = request("GET", p, null)
-                ok = true
                 break
             } catch (_: Exception) {
             }
         }
-        if (!ok) return@runCatching null
+        val bodyText = raw ?: return@runCatching null
 
-        val root = JSONObject(raw)
+        val root = JSONObject(bodyText)
         val obj = root.optJSONObject("order") ?: root.optJSONObject("task") ?: return@runCatching null
         val id = obj.optString("id", "")
         val url = obj.optString("url", obj.optString("target_url", ""))
@@ -110,15 +107,19 @@ class WorkerApiClient(private val config: WorkerConfig) {
             if (jsonBody != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                OutputStreamWriter(outputStream, Charsets.UTF_8).use {
-                    it.write(jsonBody)
-                    it.flush()
+                OutputStreamWriter(outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(jsonBody)
+                    writer.flush()
                 }
             }
         }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
+        val text = if (stream != null) {
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        } else {
+            ""
+        }
         conn.disconnect()
         if (code !in 200..299) error("HTTP $code: $text")
         return text
